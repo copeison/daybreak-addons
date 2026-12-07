@@ -1,0 +1,8 @@
+# build output
+out/
+bin/
+obj/
+
+# signing keys never belong in the repo, the private one is a GitHub secret
+*.pem
+*.key
