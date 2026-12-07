@@ -1,0 +1,108 @@
+# Builds every addon in addons/ from its reviewed commit, signs the catalog and uploads it all
+# to R2, where Daybreak's Browse tab reads it (https://updates.r33.ca/addons/).
+#
+# Two jobs on purpose. "build" runs the addons' own build files, so it gets no secrets at all.
+# "publish" holds the signing key and the R2 keys, and never runs addon code: it only signs
+# what "build" produced and uploads it.
+#
+# Pull requests only run "build", so a submission shows whether it builds before it's merged.
+name: Publish addons
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ "addons/**", "tools/**", ".github/workflows/publish.yml" ]
+  pull_request:
+    paths: [ "addons/**", "tools/**", ".github/workflows/publish.yml" ]
+  workflow_dispatch:
+
+# one publish at a time, so two merges can't upload half a catalog each
+concurrency:
+  group: publish-addons
+  cancel-in-progress: false
+
+env:
+  CATALOG_URL: https://updates.r33.ca/addons/catalog.json
+  R2_ENDPOINT: https://32d2eeb5b5bc6f1ad9abea3d750fae15.r2.cloudflarestorage.com
+  R2_BUCKET: daybreak-store
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # addons whose commit hasn't changed since the live catalog are reused, not rebuilt
+      - name: Build the catalog
+        run: dotnet run tools/catalog.cs -- build out --previous "$CATALOG_URL"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # the secrets live on this environment, which only main can use
+    environment: publish
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog
+          path: out/
+
+      - name: Sign the catalog
+        env:
+          DAYBREAK_CATALOG_KEY: ${{ secrets.DAYBREAK_CATALOG_KEY }}
+        run: dotnet run tools/catalog.cs -- sign out/catalog.json
+
+      - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # newer AWS CLIs add checksums R2 doesn't accept, Cloudflare's advice is to turn them off
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          s3() { aws s3 --endpoint-url "$R2_ENDPOINT" "$@"; }
+          s3api() { aws s3api --endpoint-url "$R2_ENDPOINT" "$@"; }
+
+          # Zips first, so the catalog never lists a file that isn't there yet.
+          # A version's zip is never replaced: if it's already uploaded, it's skipped.
+          if [ -d out/addons ]; then
+            find out/addons -name '*.zip' | while read -r zip; do
+              key="addons/${zip#out/addons/}"
+              if s3api head-object --bucket "$R2_BUCKET" --key "$key" >/dev/null 2>&1; then
+                echo "$key is already uploaded, skipping"
+              else
+                s3 cp "$zip" "s3://$R2_BUCKET/$key" \
+                  --content-type application/zip \
+                  --cache-control "public, max-age=31536000, immutable"
+              fi
+            done
+          fi
+
+          # Then the catalog and its signature. Kept short in caches, so new addons and
+          # withdrawn ones reach people within a few minutes.
+          s3 cp out/catalog.json.sig "s3://$R2_BUCKET/addons/catalog.json.sig" \
+            --content-type text/plain --cache-control "public, max-age=60"
+          s3 cp out/catalog.json "s3://$R2_BUCKET/addons/catalog.json" \
+            --content-type application/json --cache-control "public, max-age=60"
